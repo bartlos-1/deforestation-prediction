@@ -37,9 +37,18 @@
       <!-- HISTORY -->
       <section class="tab-panel" data-panel="history">
         <p class="lede">Observed tree-cover loss (Hansen Global Forest Change). Draw an area on the map to see its annual trend.</p>
-        <div class="control-row">
-          <label class="field">From <select id="year-from"></select></label>
-          <label class="field">To <select id="year-to"></select></label>
+        <div class="range" id="year-range">
+          <div class="range-head">
+            <span class="range-label" id="year-range-label">Years</span>
+            <output id="year-out" for="year-from year-to"></output>
+          </div>
+          <div class="range-slider">
+            <div class="range-track"><div class="range-fill" id="year-fill"></div></div>
+            <input type="range" id="year-from" step="1" aria-label="First year" />
+            <input type="range" id="year-to" step="1" aria-label="Last year" />
+          </div>
+          <div class="range-ticks" id="year-ticks" aria-hidden="true"></div>
+          <div class="seg presets" id="year-presets" role="group" aria-label="Year presets"></div>
         </div>
         <div class="legend" id="history-legend"></div>
         <div class="tiles" id="history-tiles"></div>
@@ -92,7 +101,7 @@
         <h2>Data</h2>
         <ul>
           <li>Hansen et al., Global Forest Change (University of Maryland) · USGS Landsat Collection 2 · MODIS MCD64A1 burned area · SRTM.</li>
-          <li>Basemap © OpenStreetMap contributors, © CARTO.</li>
+          <li>Basemaps: © OpenStreetMap contributors, © CARTO (map) · Esri, Maxar, Earthstar Geographics (satellite) · Esri, HERE, Garmin, USGS (terrain).</li>
         </ul>
       </section>
     </aside>
@@ -104,6 +113,14 @@
         <button id="clear-btn" class="btn" type="button" hidden>Clear area</button>
       </div>
       <p id="draw-hint" class="map-hint" hidden>Click to add points · click the first point or double-click to finish · Esc to cancel</p>
+      <div class="basemap-ctl" role="group" aria-label="Map display">
+        <div class="seg" id="basemap-seg" role="radiogroup" aria-label="Map mode"></div>
+        <label class="opacity-ctl">
+          <span>Overlay</span>
+          <input type="range" id="overlay-opacity" min="0" max="100" step="5" aria-label="Overlay opacity" />
+          <output id="overlay-out"></output>
+        </label>
+      </div>
       <div id="map-tip" class="tooltip" hidden></div>
       <div id="map-status" class="map-status">Loading data…</div>
     </section>

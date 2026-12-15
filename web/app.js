@@ -20,6 +20,32 @@ const STYLE = {
 };
 const MAP_TABS = ["history", "risk"];
 
+// Basemaps. "map" follows the light/dark theme; the raster ones are theme-independent.
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services";
+const esriTiles = (name) => `${ESRI}/${name}/MapServer/tile/{z}/{y}/{x}`;
+function rasterStyle(tiles, attribution, labels) {
+  const style = {
+    version: 8,
+    sources: { base: { type: "raster", tiles: [tiles], tileSize: 256, maxzoom: 19, attribution } },
+    layers: [{ id: "base", type: "raster", source: "base" }],
+  };
+  if (labels) {
+    style.sources.labels = { type: "raster", tiles: [labels], tileSize: 256, maxzoom: 19 };
+    style.layers.push({ id: "labels", type: "raster", source: "labels" });
+  }
+  return style;
+}
+const BASEMAPS = {
+  map: { label: "Map", style: () => STYLE[currentTheme()] },
+  satellite: {
+    label: "Satellite",
+    style: () => rasterStyle(esriTiles("World_Imagery"), "Imagery © Esri, Maxar, Earthstar Geographics", esriTiles("Reference/World_Boundaries_and_Places")),
+  },
+  terrain: { label: "Terrain", style: () => rasterStyle(esriTiles("World_Topo_Map"), "© Esri, HERE, Garmin, USGS, NGA, © OpenStreetMap contributors") },
+};
+const stored = (k, fallback) => { try { return localStorage.getItem(k) ?? fallback; } catch (e) { return fallback; } };
+const store = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+
 const state = {
   tab: "history",
   data: {},
@@ -30,6 +56,8 @@ const state = {
   drawing: false,
   vertices: [],
   mapTab: "history",
+  basemap: BASEMAPS[stored("basemap")] ? stored("basemap") : "map",
+  opacity: Math.min(1, Math.max(0, +stored("overlayOpacity", 0.78) || 0.78)),
 };
 
 /* ---------------------------------------------------------------- theme */
@@ -48,15 +76,22 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   if (!document.documentElement.dataset.theme) onThemeChange();
 });
 function onThemeChange() {
-  map.setStyle(STYLE[currentTheme()], { diff: false });
+  if (state.basemap === "map") map.setStyle(BASEMAPS.map.style(), { diff: false });
   renderPanel();
 }
-const seqColors = () => [1, 2, 3, 4, 5, 6, 7].map((i) => css(`--seq-${i}`));
+// Map ramp follows how bright the basemap is, so high-loss cells always contrast with what is under them:
+// dark ramp (light = high) on dark basemaps and satellite, light ramp (dark = high) on light basemaps and terrain.
+const RAMPS = {
+  light: ["#fde3d4", "#f9bf9c", "#f39566", "#eb6834", "#c84f1d", "#973912", "#66260b"],
+  dark: ["#4a1f0a", "#7a3312", "#a8461a", "#d95926", "#ee8550", "#f6ad85", "#fcd8c2"],
+};
+const basemapTone = () => (state.basemap === "terrain" ? "light" : state.basemap === "satellite" ? "dark" : currentTheme());
+const seqColors = () => RAMPS[basemapTone()];
 
 /* ---------------------------------------------------------------- map */
 const map = new maplibregl.Map({
   container: "map",
-  style: STYLE[currentTheme()],
+  style: BASEMAPS[state.basemap].style(),
   bounds: [[-122.8, 48.9], [-113.5, 54.5]],
   fitBoundsOptions: { padding: 30 },
   attributionControl: { compact: true },
@@ -68,8 +103,9 @@ map.on("style.load", () => {
   map.addSource("cells", { type: "geojson", data: emptyFC() });
   map.addSource("roi", { type: "geojson", data: roiFeature() });
   map.addSource("draw", { type: "geojson", data: emptyFC() });
-  const firstSymbol = map.getStyle().layers.find((l) => l.type === "symbol")?.id;
-  map.addLayer({ id: "cells-fill", type: "fill", source: "cells", paint: { "fill-color": "#000", "fill-opacity": 0.78 } }, firstSymbol);
+  // keep place labels above the data: vector symbol layers, or the raster "labels" layer on satellite
+  const firstSymbol = map.getStyle().layers.find((l) => l.type === "symbol" || l.id === "labels")?.id;
+  map.addLayer({ id: "cells-fill", type: "fill", source: "cells", paint: { "fill-color": "#000", "fill-opacity": state.opacity } }, firstSymbol);
   map.addLayer({ id: "roi-line", type: "line", source: "roi", paint: { "line-color": css("--ink-2"), "line-width": 1, "line-dasharray": [3, 3] } });
   map.addLayer({ id: "draw-fill", type: "fill", source: "draw", filter: ["==", "$type", "Polygon"], paint: { "fill-color": css("--series-1"), "fill-opacity": 0.08 } });
   map.addLayer({ id: "draw-line", type: "line", source: "draw", filter: ["!=", "$type", "Point"], paint: { "line-color": css("--series-1"), "line-width": 2 } });
@@ -327,7 +363,8 @@ const tile = (label, value, note = "") => `<div class="tile"><div class="label">
 
 function segmented(container, items, selected, onPick) {
   container.innerHTML = items.map(([v, label]) => `<button role="radio" aria-checked="${v === selected}" data-v="${v}">${label}</button>`).join("");
-  $$("button", container).forEach((b) => b.addEventListener("click", () => onPick(+b.dataset.v)));
+  const val = (v) => (v !== "" && !Number.isNaN(+v) ? +v : v);
+  $$("button", container).forEach((b) => b.addEventListener("click", () => onPick(val(b.dataset.v))));
 }
 
 /* ---------------------------------------------------------------- panels */
@@ -461,6 +498,27 @@ function renderPanel() {
   renderLegend();
 }
 
+/* ---------------------------------------------------------------- basemap & overlay opacity */
+function initMapControls() {
+  const seg = $("#basemap-seg");
+  const draw = () => segmented(seg, Object.entries(BASEMAPS).map(([k, b]) => [k, b.label]), state.basemap, (k) => {
+    if (k === state.basemap) return;
+    state.basemap = k; store("basemap", k);
+    map.setStyle(BASEMAPS[k].style(), { diff: false });
+    draw();
+  });
+  draw();
+  const slider = $("#overlay-opacity"), out = $("#overlay-out");
+  const show = () => { out.textContent = `${Math.round(state.opacity * 100)}%`; };
+  slider.value = Math.round(state.opacity * 100); show();
+  slider.addEventListener("input", () => {
+    state.opacity = slider.value / 100; show();
+    if (map.getLayer("cells-fill")) map.setPaintProperty("cells-fill", "fill-opacity", state.opacity);
+  });
+  slider.addEventListener("change", () => store("overlayOpacity", state.opacity));
+}
+initMapControls();
+
 /* ---------------------------------------------------------------- tabs & controls */
 $$(".tabs button").forEach((b) =>
   b.addEventListener("click", () => {
@@ -473,19 +531,55 @@ $$(".tabs button").forEach((b) =>
   })
 );
 
-function initYearSelects(years) {
-  const opts = years.map((y) => `<option value="${y}">${y}</option>`).join("");
-  $("#year-from").innerHTML = opts; $("#year-to").innerHTML = opts;
-  $("#year-from").value = state.yearFrom; $("#year-to").value = state.yearTo;
-  const onChange = (e) => {
-    let a = +$("#year-from").value, b = +$("#year-to").value;
-    if (a > b) { if (e.target.id === "year-from") b = a; else a = b; }
+// Two overlapping range inputs form one dual-handle slider; presets jump to common ranges.
+function initYearRange(years) {
+  const lo = years[0], hi = years.at(-1);
+  const from = $("#year-from"), to = $("#year-to");
+  for (const el of [from, to]) { el.min = lo; el.max = hi; }
+  from.value = state.yearFrom; to.value = state.yearTo;
+
+  const frac = (y) => (y - lo) / (hi - lo);
+  const ticks = years.filter((y) => y === lo || y === hi || (y % 5 === 0 && y - lo >= 3 && hi - y >= 3));
+  $("#year-ticks").innerHTML = ticks.map((y) => `<span style="--f:${frac(y)}">${y}</span>`).join("");
+
+  const presets = [
+    ["all", "All years", lo, hi],
+    ["10", "Last 10", Math.max(lo, hi - 9), hi],
+    ["5", "Last 5", Math.max(lo, hi - 4), hi],
+    ["1", String(hi), hi, hi],
+  ];
+  const presetBox = $("#year-presets");
+  presetBox.innerHTML = presets.map(([k, label]) => `<button type="button" data-k="${k}" aria-pressed="false">${label}</button>`).join("");
+  presetBox.addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    const [, , a, z] = presets.find((p) => p[0] === b.dataset.k);
+    from.value = a; to.value = z; sync(); commit();
+  });
+
+  function sync() {
+    let a = +from.value, b = +to.value;
+    if (a > b) { if (document.activeElement === to) a = b; else b = a; from.value = a; to.value = b; }
     state.yearFrom = a; state.yearTo = b;
-    $("#year-from").value = a; $("#year-to").value = b;
-    updateMapLayer(); renderHistoryPanel();
-  };
-  $("#year-from").addEventListener("change", onChange);
-  $("#year-to").addEventListener("change", onChange);
+    $("#year-out").textContent = a === b ? String(a) : `${a} – ${b}`;
+    const fill = $("#year-fill");
+    fill.style.left = `${frac(a) * 100}%`; fill.style.right = `${(1 - frac(b)) * 100}%`;
+    // when the handles meet, keep the one that can still move on top
+    from.style.zIndex = a === b && a === hi ? 3 : 2;
+    from.setAttribute("aria-valuetext", `from ${a}`); to.setAttribute("aria-valuetext", `to ${b}`);
+    presetBox.querySelectorAll("button").forEach((btn) => {
+      const p = presets.find((x) => x[0] === btn.dataset.k);
+      btn.setAttribute("aria-pressed", String(p[2] === a && p[3] === b));
+    });
+  }
+  // map + panel redraws are throttled to one per frame while dragging
+  let pending = false;
+  function commit() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => { pending = false; updateMapLayer(); renderHistoryPanel(); });
+  }
+  for (const el of [from, to]) el.addEventListener("input", () => { sync(); commit(); });
+  sync();
 }
 
 let resizeTimer;
@@ -507,7 +601,7 @@ const load = (name) => fetch(`data/${name}.json`).then((r) => (r.ok ? r.json() :
   $("#region-sub").textContent = `${meta.region ?? "Study region"} · tree-cover loss ${history ? `${history.years[0]}–${history.years.at(-1)}` : ""}${risk ? ` · risk ${risk.labels[String(risk.horizons.at(-1))]}` : ""}`;
   if (history) {
     state.yearFrom = history.years[0]; state.yearTo = history.years.at(-1);
-    initYearSelects(history.years);
+    initYearRange(history.years);
   }
   if (risk) state.horizon = risk.horizons[0];
   $("#map-status").hidden = true;
