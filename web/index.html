@@ -48,6 +48,14 @@
             <input type="range" id="year-to" step="1" aria-label="Last year" />
           </div>
           <div class="range-ticks" id="year-ticks" aria-hidden="true"></div>
+          <div class="play-row">
+            <button id="play-btn" class="btn play-btn" type="button" aria-pressed="false">
+              <svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z" fill="currentColor"/></svg>
+              <svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h3v11H4zM9 2.5h3v11H9z" fill="currentColor"/></svg>
+              <span id="play-label">Play year by year</span>
+            </button>
+            <span class="play-status" id="play-status" aria-live="polite"></span>
+          </div>
           <div class="seg presets" id="year-presets" role="group" aria-label="Year presets"></div>
         </div>
         <div class="legend" id="history-legend"></div>

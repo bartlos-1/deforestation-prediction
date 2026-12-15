@@ -77,7 +77,12 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
 });
 function onThemeChange() {
   if (state.basemap === "map") map.setStyle(BASEMAPS.map.style(), { diff: false });
+  setAttribTone();
   renderPanel();
+}
+// Attribution text: dark only on the light flat map, light everywhere else (dark map, satellite, terrain).
+function setAttribTone() {
+  $(".map-wrap").dataset.attrib = state.basemap === "map" && currentTheme() === "light" ? "dark" : "light";
 }
 // Map ramp follows how bright the basemap is, so high-loss cells always contrast with what is under them:
 // dark ramp (light = high) on dark basemaps and satellite, light ramp (dark = high) on light basemaps and terrain.
@@ -184,7 +189,20 @@ function layerModel() {
   }
   if (!history) return null;
   const sums = history.cells.map(histValue);
+  if (state.yearFrom === state.yearTo) {
+    // single years share one scale (pooled over all years), so stepping through years is comparable
+    return { meta: history, value: histValue, values: sums, breaks: singleYearBreaks(history), fmt: compact, title: `Loss pixels per cell, ${state.yearFrom} (same scale for every year)` };
+  }
   return { meta: history, value: histValue, values: sums, breaks: quantileBreaks(sums), fmt: compact, title: `Loss pixels per cell, ${state.yearFrom}–${state.yearTo} (quantile classes)` };
+}
+
+function singleYearBreaks(h) {
+  if (!h._yearBreaks) {
+    const all = [];
+    for (const [, , counts] of h.cells) for (const c of counts) if (c > 0) all.push(c);
+    h._yearBreaks = quantileBreaks(all);
+  }
+  return h._yearBreaks;
 }
 
 let currentModel = null, lastImage = null;
@@ -454,7 +472,15 @@ function renderHistoryPanel() {
   const early = n ? inRange.slice(0, n).reduce((a, b) => a + b, 0) / n : 0;
   const late = n ? inRange.slice(-n).reduce((a, b) => a + b, 0) / n : 0;
   const change = early > 0 ? (late - early) / early : null;
-  $("#history-tiles").innerHTML =
+  if (i0 === i1) {
+    // one year (e.g. during playback): compare it with the other years instead of a peak/trend
+    const avg = series.reduce((a, b) => a + b, 0) / series.length;
+    const rank = series.filter((v) => v > series[i0]).length + 1;
+    $("#history-tiles").innerHTML =
+      tile("Loss pixels", compact(total), String(state.yearFrom)) +
+      tile("vs. average year", avg > 0 ? `${total >= avg ? "+" : ""}${pct(total / avg - 1, 0)}` : "—", `${h.years[0]}–${h.years.at(-1)} mean`) +
+      tile("Rank", `#${rank}`, `of ${series.length} years, by loss`);
+  } else $("#history-tiles").innerHTML =
     tile("Loss pixels", compact(total), `${state.yearFrom}–${state.yearTo}`) +
     tile("Peak year", total ? h.years[i0 + peakIdx] : "—", total ? `${compact(inRange[peakIdx])} pixels` : "") +
     tile(n ? `Last ${n} vs first ${n} yrs` : "Change", change == null ? "—" : `${change > 0 ? "+" : ""}${pct(change, 0)}`, "mean per year");
@@ -573,7 +599,7 @@ function initMapControls() {
   const seg = $("#basemap-seg");
   const draw = () => segmented(seg, Object.entries(BASEMAPS).map(([k, b]) => [k, b.label]), state.basemap, (k) => {
     if (k === state.basemap) return;
-    state.basemap = k; store("basemap", k);
+    state.basemap = k; store("basemap", k); setAttribTone();
     map.setStyle(BASEMAPS[k].style(), { diff: false });
     draw();
   });
@@ -588,11 +614,13 @@ function initMapControls() {
   slider.addEventListener("change", () => store("overlayOpacity", state.opacity));
 }
 initMapControls();
+setAttribTone();
 
 /* ---------------------------------------------------------------- tabs & controls */
 $$(".tabs button").forEach((b) =>
   b.addEventListener("click", () => {
     if (state.drawing) cancelDraw();
+    if (b.dataset.tab !== "history") stopPlayback();
     state.tab = b.dataset.tab;
     $$(".tabs button").forEach((x) => x.setAttribute("aria-selected", String(x === b)));
     $$(".tab-panel").forEach((p) => (p.hidden = p.dataset.panel !== state.tab));
@@ -623,7 +651,7 @@ function initYearRange(years) {
   presetBox.addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
     const [, , a, z] = presets.find((p) => p[0] === b.dataset.k);
-    from.value = a; to.value = z; sync(); commit();
+    stopPlayback(); from.value = a; to.value = z; sync(); commit();
   });
 
   function sync() {
@@ -648,9 +676,44 @@ function initYearRange(years) {
     pending = true;
     requestAnimationFrame(() => { pending = false; updateMapLayer(); renderHistoryPanel(); });
   }
-  for (const el of [from, to]) el.addEventListener("input", () => { sync(); commit(); });
+  for (const el of [from, to]) el.addEventListener("input", () => { stopPlayback(); sync(); commit(); });
+
+  /* playback: steps through the selected range one year at a time, then restores the range */
+  const STEP_MS = 900;
+  const playBtn = $("#play-btn"), playLabel = $("#play-label"), playStatus = $("#play-status");
+  let play = null;   // { range: [a, b], year, orig: selection to restore, timer, paused }
+  const show = (y) => { from.value = y; to.value = y; sync(); commit(); };
+  function setButton(playing) {
+    playBtn.setAttribute("aria-pressed", String(playing));
+    playLabel.textContent = playing ? "Pause" : play ? "Resume" : "Play year by year";
+  }
+  function tick() {
+    if (play.year > play.range[1]) {   // finished: hold the last year briefly, then restore the range
+      const [a, b] = play.orig;
+      play.timer = setTimeout(() => { stopPlayback(); from.value = a; to.value = b; sync(); commit(); }, STEP_MS);
+      return;
+    }
+    show(play.year);
+    playStatus.textContent = `${play.year - play.range[0] + 1} of ${play.range[1] - play.range[0] + 1}`;
+    play.year++;
+    play.timer = setTimeout(tick, STEP_MS);
+  }
+  playBtn.addEventListener("click", () => {
+    if (play && !play.paused) { clearTimeout(play.timer); play.paused = true; setButton(false); return; }
+    if (!play) {
+      // a single selected year plays from that year to the end; a range plays within itself
+      const a = state.yearFrom, b = state.yearTo === a ? hi : state.yearTo;
+      play = { range: [a === b ? lo : a, b], year: a === b && a === hi ? lo : a, orig: [state.yearFrom, state.yearTo] };
+    }
+    play.paused = false; setButton(true); tick();
+  });
+  stopPlayback = () => {
+    if (!play) return;
+    clearTimeout(play.timer); play = null; playStatus.textContent = ""; setButton(false);
+  };
   sync();
 }
+let stopPlayback = () => {};
 
 let resizeTimer;
 addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderPanel, 150); });
