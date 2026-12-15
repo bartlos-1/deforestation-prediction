@@ -100,16 +100,19 @@ map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-ri
 map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-right");
 
 map.on("style.load", () => {
-  map.addSource("cells", { type: "geojson", data: emptyFC() });
+  map.addSource("cells", { type: "image", url: BLANK_PNG, coordinates: imageCorners(ROI, 1, 1, 0.04) });
   map.addSource("roi", { type: "geojson", data: roiFeature() });
   map.addSource("draw", { type: "geojson", data: emptyFC() });
   // keep place labels above the data: vector symbol layers, or the raster "labels" layer on satellite
   const firstSymbol = map.getStyle().layers.find((l) => l.type === "symbol" || l.id === "labels")?.id;
-  map.addLayer({ id: "cells-fill", type: "fill", source: "cells", paint: { "fill-color": "#000", "fill-opacity": state.opacity } }, firstSymbol);
+  map.addLayer({ id: "cells-img", type: "raster", source: "cells",
+    paint: { "raster-opacity": state.opacity, "raster-resampling": "nearest", "raster-fade-duration": 0 } }, firstSymbol);
   map.addLayer({ id: "roi-line", type: "line", source: "roi", paint: { "line-color": css("--ink-2"), "line-width": 1, "line-dasharray": [3, 3] } });
   map.addLayer({ id: "draw-fill", type: "fill", source: "draw", filter: ["==", "$type", "Polygon"], paint: { "fill-color": css("--series-1"), "fill-opacity": 0.08 } });
   map.addLayer({ id: "draw-line", type: "line", source: "draw", filter: ["!=", "$type", "Point"], paint: { "line-color": css("--series-1"), "line-width": 2 } });
   map.addLayer({ id: "draw-pts", type: "circle", source: "draw", filter: ["==", "$type", "Point"], paint: { "circle-radius": 4, "circle-color": css("--series-1"), "circle-stroke-color": css("--surface"), "circle-stroke-width": 2 } });
+  // new style: the placeholder image is loading now, so the real one queues behind it
+  lastImage = BLANK_PNG; imageLoading = true; loadStarted = performance.now(); pendingImage = null;
   if (state.data.history || state.data.risk) updateMapLayer();
   renderDraw();
 });
@@ -120,11 +123,6 @@ function roiFeature() {
   const [x0, y0, x1, y1] = ROI;
   return { type: "Feature", geometry: { type: "LineString", coordinates: [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]] } };
 }
-function cellPolygon(meta, ix, iy) {
-  const [ox, oy] = meta.roi, r = meta.res;
-  const x0 = ox + ix * r, y0 = oy + iy * r;
-  return [[[x0, y0], [x0 + r, y0], [x0 + r, y0 + r], [x0, y0 + r], [x0, y0]]];
-}
 const cellCenter = (meta, ix, iy) => [meta.roi[0] + (ix + 0.5) * meta.res, meta.roi[1] + (iy + 0.5) * meta.res];
 
 function quantileBreaks(values, n = 7) {
@@ -134,43 +132,113 @@ function quantileBreaks(values, n = 7) {
   for (let i = 1; i < n; i++) out.push(v[Math.min(v.length - 1, Math.floor((i / n) * v.length))]);
   return [...new Set(out)];
 }
-function stepExpr(breaks, colors) {
-  const expr = ["step", ["get", "v"], colors[0]];
-  breaks.forEach((b, i) => expr.push(b, colors[Math.min(i + 1, colors.length - 1)]));
-  return expr;
-}
 const hIndex = () => state.data.risk.horizons.indexOf(state.horizon);
+
+/* ---------------------------------------------------------------- cell raster
+ * The cells are a regular lon/lat grid, so they are painted into a small image (one column per cell,
+ * several rows per cell) shown as a raster layer. Changing years, horizon or tab redraws that image in a
+ * few milliseconds; the map never re-processes geometry, so nothing queues up while a slider is dragged. */
+const BLANK_PNG = (() => { const c = document.createElement("canvas"); c.width = c.height = 1; return c.toDataURL(); })();
+const ROWS_PER_CELL = 4;   // rows are spaced evenly in Web Mercator, so latitude lines stay straight
+const mercY = (lat) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
+const latOf = (y) => (Math.atan(Math.sinh(y)) * 180) / Math.PI;
+
+function gridOf(meta) {
+  if (meta._grid) return meta._grid;
+  const [x0, y0, x1, y1] = meta.roi, r = meta.res;
+  let nx = Math.ceil((x1 - x0) / r - 1e-9), ny = Math.ceil((y1 - y0) / r - 1e-9);
+  for (const c of meta.cells) { nx = Math.max(nx, c[0] + 1); ny = Math.max(ny, c[1] + 1); }
+  const index = new Int32Array(nx * ny).fill(-1);   // (ix, iy) → row in meta.cells
+  meta.cells.forEach((c, k) => { index[c[1] * nx + c[0]] = k; });
+  return (meta._grid = { nx, ny, index });
+}
+function imageCorners(roi, nx, ny, res) {
+  const x0 = roi[0], y0 = roi[1], x1 = x0 + nx * res, y1 = y0 + ny * res;
+  return [[x0, y1], [x1, y1], [x1, y0], [x0, y0]];
+}
+function cellAt(meta, lngLat) {
+  const { nx, ny, index } = gridOf(meta);
+  const ix = Math.floor((lngLat.lng - meta.roi[0]) / meta.res), iy = Math.floor((lngLat.lat - meta.roi[1]) / meta.res);
+  if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) return null;
+  const k = index[iy * nx + ix];
+  return k < 0 ? null : meta.cells[k];
+}
+const hexRGB = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+
+const yearIdx = () => [state.yearFrom - state.data.history.years[0], state.yearTo - state.data.history.years[0]];
+function histValue(cell) {
+  const [i0, i1] = yearIdx(), counts = cell[2];
+  let v = 0;
+  for (let i = i0; i <= i1; i++) v += counts[i];
+  return v;
+}
+const riskValue = (cell) => cell[3 + hIndex()];
 
 function layerModel() {
   const { history, risk } = state.data;
   if (state.mapTab === "risk" && risk) {
-    const hi = hIndex();
-    const feats = risk.cells.map((c) => ({ type: "Feature", properties: { v: c[3 + hi], n: c[2], kind: "risk" }, geometry: { type: "Polygon", coordinates: cellPolygon(risk, c[0], c[1]) } }));
     // classes as multiples of the regional mean, so the map reads "how much riskier than average"
     const mean = risk.mean_p[String(state.horizon)];
     const breaks = [0.5, 1, 2, 4, 8, 16].map((m) => m * mean);
-    return { feats, breaks, fmt: (x) => pct(x), title: `Probability of loss, ${risk.labels[String(state.horizon)]}`, legendNote: `regional mean ${pct(mean)}` };
+    return { meta: risk, value: riskValue, breaks, fmt: (x) => pct(x), title: `Probability of loss, ${risk.labels[String(state.horizon)]}`, legendNote: `regional mean ${pct(mean)}` };
   }
-  if (!history) return { feats: [], breaks: [], fmt: String, title: "" };
-  const i0 = state.yearFrom - history.years[0], i1 = state.yearTo - history.years[0];
-  const feats = [];
-  for (const [ix, iy, counts] of history.cells) {
-    let v = 0;
-    for (let i = i0; i <= i1; i++) v += counts[i];
-    if (v > 0) feats.push({ type: "Feature", properties: { v, kind: "history" }, geometry: { type: "Polygon", coordinates: cellPolygon(history, ix, iy) } });
-  }
-  return { feats, breaks: quantileBreaks(feats.map((f) => f.properties.v)), fmt: compact, title: `Loss pixels per cell, ${state.yearFrom}–${state.yearTo} (quantile classes)` };
+  if (!history) return null;
+  const sums = history.cells.map(histValue);
+  return { meta: history, value: histValue, values: sums, breaks: quantileBreaks(sums), fmt: compact, title: `Loss pixels per cell, ${state.yearFrom}–${state.yearTo} (quantile classes)` };
 }
 
-let currentModel = null;
+let currentModel = null, lastImage = null;
+const canvas = document.createElement("canvas");
 function updateMapLayer() {
-  if (!map.getSource("cells")) return;
+  const src = map.getSource("cells");
+  if (!src) return;
   currentModel = layerModel();
-  const colors = seqColors();
-  map.getSource("cells").setData({ type: "FeatureCollection", features: currentModel.feats });
-  map.setPaintProperty("cells-fill", "fill-color", currentModel.breaks.length ? stepExpr(currentModel.breaks, colors) : colors[3]);
+  if (!currentModel) return;
+  const { meta, value, breaks } = currentModel;
+  const { nx, ny } = gridOf(meta);
+  const colors = seqColors().map(hexRGB);
+
+  // colour per cell (RGBA), then stretch rows to Web Mercator spacing
+  const cellRGBA = new Uint8ClampedArray(nx * ny * 4);
+  const vals = currentModel.values;
+  meta.cells.forEach((c, k) => {
+    const v = vals ? vals[k] : value(c);
+    if (!(v > 0)) return;
+    let ci = 0;
+    while (ci < breaks.length && v >= breaks[ci]) ci++;
+    const [r, g, b] = colors[Math.min(ci, colors.length - 1)], o = (c[1] * nx + c[0]) * 4;
+    cellRGBA[o] = r; cellRGBA[o + 1] = g; cellRGBA[o + 2] = b; cellRGBA[o + 3] = 255;
+  });
+  const H = ny * ROWS_PER_CELL, yTop = mercY(meta.roi[1] + ny * meta.res), yBot = mercY(meta.roi[1]);
+  canvas.width = nx; canvas.height = H;
+  const ctx = canvas.getContext("2d"), img = ctx.createImageData(nx, H), rowBytes = nx * 4;
+  for (let row = 0; row < H; row++) {
+    const lat = latOf(yTop - ((row + 0.5) / H) * (yTop - yBot));
+    const iy = Math.min(ny - 1, Math.max(0, Math.floor((lat - meta.roi[1]) / meta.res)));
+    img.data.set(cellRGBA.subarray(iy * rowBytes, (iy + 1) * rowBytes), row * rowBytes);
+  }
+  ctx.putImageData(img, 0, 0);
+  pushImage(canvas.toDataURL(), imageCorners(meta.roi, nx, ny, meta.res));
   renderLegend();
 }
+
+// One image load at a time: while one is in flight only the newest pending image is kept, so fast
+// slider drags never pile up (or abort) loads.
+let imageLoading = false, pendingImage = null, loadStarted = 0;
+function pushImage(url, coordinates) {
+  if (url === lastImage) { pendingImage = null; return; }
+  // (a load that never reports back is given up on after 2 s, so the map can't get stuck)
+  if (imageLoading && performance.now() - loadStarted < 2000) { pendingImage = { url, coordinates }; return; }
+  const src = map.getSource("cells");
+  if (!src) return;
+  imageLoading = true; lastImage = url; loadStarted = performance.now();
+  src.updateImage({ url, coordinates });
+}
+map.on("sourcedata", (e) => {
+  if (e.sourceId !== "cells" || !imageLoading || !map.getSource("cells")?.loaded()) return;
+  imageLoading = false;
+  if (pendingImage) { const { url, coordinates } = pendingImage; pendingImage = null; pushImage(url, coordinates); }
+});
 
 function renderLegend() {
   if (!currentModel) return;
@@ -183,17 +251,19 @@ function renderLegend() {
     ${legendNote ? `<div class="legend-note">${legendNote}</div>` : ""}`;
 }
 
-/* map hover */
+/* map hover: look the cell up from the pointer position */
 const mapTip = $("#map-tip");
-map.on("mousemove", "cells-fill", (e) => {
-  if (state.drawing) return;
-  const p = e.features[0].properties;
-  mapTip.innerHTML = p.kind === "history"
-    ? `<div class="t-label">${state.yearFrom}–${state.yearTo}</div><strong>${fmt.format(p.v)}</strong> loss pixels`
-    : `<div class="t-label">${state.data.risk.labels[String(state.horizon)]} · ${p.n} grid points</div><strong>${pct(p.v)}</strong> probability of loss`;
+map.on("mousemove", (e) => {
+  const m = currentModel;
+  const cell = !state.drawing && m && state.tab !== "about" ? cellAt(m.meta, e.lngLat) : null;
+  const v = cell ? m.value(cell) : 0;
+  if (!(v > 0)) { mapTip.hidden = true; return; }
+  mapTip.innerHTML = m.meta === state.data.risk
+    ? `<div class="t-label">${state.data.risk.labels[String(state.horizon)]} · ${cell[2]} grid points</div><strong>${pct(v)}</strong> probability of loss`
+    : `<div class="t-label">${state.yearFrom}–${state.yearTo}</div><strong>${fmt.format(Math.round(v))}</strong> loss pixels`;
   placeTip(mapTip, e.originalEvent.clientX, e.originalEvent.clientY);
 });
-map.on("mouseleave", "cells-fill", () => { mapTip.hidden = true; });
+map.getCanvasContainer().addEventListener("mouseleave", () => { mapTip.hidden = true; });
 
 function placeTip(tip, x, y) {
   tip.hidden = false;
@@ -513,7 +583,7 @@ function initMapControls() {
   slider.value = Math.round(state.opacity * 100); show();
   slider.addEventListener("input", () => {
     state.opacity = slider.value / 100; show();
-    if (map.getLayer("cells-fill")) map.setPaintProperty("cells-fill", "fill-opacity", state.opacity);
+    if (map.getLayer("cells-img")) map.setPaintProperty("cells-img", "raster-opacity", state.opacity);
   });
   slider.addEventListener("change", () => store("overlayOpacity", state.opacity));
 }
