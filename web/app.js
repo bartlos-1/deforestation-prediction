@@ -378,7 +378,7 @@ function hover(node, html) {
   node.addEventListener("mouseleave", () => (chartTip.hidden = true));
 }
 
-function barChart(container, { labels, values, highlight, yFmt, tipFmt }) {
+function barChart(container, { labels, values, highlight, yFmt, tipFmt, onPick }) {
   container.innerHTML = "";
   const W = Math.max(280, container.clientWidth), H = 190;
   const m = { t: 10, r: 6, b: 22, l: 40 };
@@ -395,10 +395,14 @@ function barChart(container, { labels, values, highlight, yFmt, tipFmt }) {
   values.forEach((v, i) => {
     const x = m.l + i * band + (band - bw) / 2;
     const h = (v / ymax) * ih, y = m.t + ih - h, r = Math.min(4, h, bw / 2);
-    if (h > 0) el("path", { class: "bar", d: `M${x},${m.t + ih}V${y + r}Q${x},${y} ${x + r},${y}H${x + bw - r}Q${x + bw},${y} ${x + bw},${y + r}V${m.t + ih}Z`, style: highlight(i) ? "" : `fill:${css("--baseline")}` }, svg);
+    const col = el("g", { class: onPick ? "col pickable" : "col" }, svg);
+    if (h > 0) el("path", { class: "bar", d: `M${x},${m.t + ih}V${y + r}Q${x},${y} ${x + r},${y}H${x + bw - r}Q${x + bw},${y} ${x + bw},${y + r}V${m.t + ih}Z`, style: highlight(i) ? "" : `fill:${css("--baseline")}` }, col);
     if (i % Math.ceil(values.length / 8) === 0 || i === values.length - 1)
       el("text", { x: m.l + i * band + band / 2, y: H - 6, "text-anchor": "middle" }, svg).textContent = labels[i];
-    hover(el("rect", { x: m.l + i * band, y: m.t, width: band, height: ih, fill: "transparent" }, svg), () => tipFmt(i));
+    // hit area covers the whole column (and the axis label below it), so short bars are easy to click
+    const hit = el("rect", { class: "hit", x: m.l + i * band, y: m.t, width: band, height: ih + m.b, fill: "transparent" }, col);
+    hover(hit, () => tipFmt(i));
+    if (onPick) hit.addEventListener("click", (e) => onPick(i, e.shiftKey));
   });
 }
 
@@ -488,6 +492,12 @@ function renderHistoryPanel() {
   barChart($("#history-chart"), {
     labels: h.years.map(String), values: series, highlight: (i) => i >= i0 && i <= i1, yFmt: compact,
     tipFmt: (i) => `<div class="t-label">${h.years[i]}</div><strong>${fmt.format(series[i])}</strong> loss pixels`,
+    onPick: (i, extend) => {
+      const y = h.years[i], { yearFrom: a, yearTo: b } = state;
+      if (extend) setYearRange(Math.min(a, y), Math.max(b, y));                       // shift: grow the range to this year
+      else if (a === y && b === y) setYearRange(h.years[0], h.years.at(-1));          // same year again: back to all years
+      else setYearRange(y, y);
+    },
   });
   $("#history-table").innerHTML = table(["Year", "Loss pixels"], h.years.map((y, i) => [y, fmt.format(series[i])]));
 }
@@ -707,6 +717,7 @@ function initYearRange(years) {
     }
     play.paused = false; setButton(true); tick();
   });
+  setYearRange = (a, b) => { stopPlayback(); from.value = a; to.value = b; sync(); commit(); };
   stopPlayback = () => {
     if (!play) return;
     clearTimeout(play.timer); play = null; playStatus.textContent = ""; setButton(false);
@@ -714,6 +725,7 @@ function initYearRange(years) {
   sync();
 }
 let stopPlayback = () => {};
+let setYearRange = () => {};
 
 let resizeTimer;
 addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderPanel, 150); });

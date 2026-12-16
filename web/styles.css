@@ -307,3 +307,9 @@ code { font-size: 12px; background: var(--surface-2); padding: 1px 4px; border-r
 .map-wrap[data-attrib="light"] .maplibregl-ctrl-attrib-button { filter: invert(1); }
 .map-wrap[data-attrib="dark"] .maplibregl-ctrl-attrib { background: rgba(255, 255, 255, 0.82) !important; color: #2b2b29; }
 .map-wrap[data-attrib="dark"] .maplibregl-ctrl-attrib a { color: #2b2b29; }
+
+/* ---------- clickable bars ---------- */
+.chart .col.pickable .hit { cursor: pointer; }
+.chart .col.pickable:hover .bar { filter: brightness(1.15); }
+.chart .col.pickable:hover .bar[style*="fill"] { filter: brightness(1.35); }
+.chart svg text { pointer-events: none; }
